@@ -1,6 +1,7 @@
 package com.example.backend;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.example.backend.service.CostTrackerService;
 import com.example.backend.service.CostTrackerService.ModelRate;
@@ -8,15 +9,26 @@ import com.example.backend.service.CostTrackerService.RequestCostSummary;
 import com.example.backend.service.CostTrackerService.RequestTracker;
 import com.example.backend.service.CostTrackerService.SessionCostSnapshot;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class CostTrackerServiceTest {
 
+    @TempDir
+    Path tempDir;
+
     @Test
-    void tracksPerApiCallAndPerRequestAndSessionTotals() {
+    void tracksPerApiCallAndPerRequestAndSessionTotals() throws Exception {
+        Path csvFile = tempDir.resolve("target/cost-tracker.csv");
+
         CostTrackerService trackerService = new CostTrackerService();
+        trackerService.setCsvPath(csvFile.toString());
         Map<String, ModelRate> rates = new HashMap<String, ModelRate>();
 
         ModelRate claudeRate = new ModelRate();
@@ -60,6 +72,16 @@ class CostTrackerServiceTest {
         assertEquals(850L, session.getTotalOutputTokens());
         assertEquals(new BigDecimal("0.00505000"), session.getTotalCostUsd());
         assertEquals(2, session.getRecentRequests().size());
+
+        assertTrue(Files.exists(csvFile));
+        List<String> lines = Files.readAllLines(csvFile, StandardCharsets.UTF_8);
+        // 1 header + 2 API_CALL + 1 REQUEST_TOTAL (req1) + 1 API_CALL + 1 REQUEST_TOTAL (req2) = 6 lines
+        assertEquals(6, lines.size());
+        assertTrue(lines.get(0).startsWith("timestamp,record_type,request_id,endpoint,round,provider,model,"));
+        assertTrue(lines.get(1).contains(",API_CALL,"));
+        assertTrue(lines.get(3).contains(",REQUEST_TOTAL,"));
+        assertTrue(lines.get(3).contains("0.00055000"));
+        assertTrue(lines.get(5).contains("0.00450000"));
     }
 }
 

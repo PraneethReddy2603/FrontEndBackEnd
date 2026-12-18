@@ -1,7 +1,14 @@
 package com.example.backend.service;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
@@ -15,10 +22,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 /**
  * Tracks token usage and USD cost per individual LLM API call and per HTTP request,
- * as well as cumulative totals across requests.
+ * logging to console and appending records to a CSV file in target/.
  */
 @Service
 @ConfigurationProperties(prefix = "app.cost")
@@ -28,12 +36,17 @@ public class CostTrackerService {
     private static final BigDecimal ONE_MILLION = new BigDecimal("1000000");
     private static final int COST_SCALE = 8;
     private static final int MAX_HISTORY = 50;
+    private static final String CSV_HEADER =
+            "timestamp,record_type,request_id,endpoint,round,provider,model,"
+                    + "input_tokens,output_tokens,total_tokens,input_cost_usd,output_cost_usd,total_cost_usd\n";
 
+    private String csvPath = "target/cost-tracker.csv";
     private BigDecimal defaultInputPerMillion = new BigDecimal("1.00");
     private BigDecimal defaultOutputPerMillion = new BigDecimal("3.00");
     private Map<String, ModelRate> models = new HashMap<String, ModelRate>();
 
     private final Deque<RequestCostSummary> recentRequests = new ConcurrentLinkedDeque<RequestCostSummary>();
+    private final Object csvLock = new Object();
     private long totalRequestCount = 0L;
     private long totalApiCallCount = 0L;
     private long totalInputTokens = 0L;
@@ -100,6 +113,76 @@ public class CostTrackerService {
         }
     }
 
+    private void appendCsvRow(
+            String recordType,
+            String requestId,
+            String endpoint,
+            String round,
+            String provider,
+            String model,
+            long inputTokens,
+            long outputTokens,
+            long totalTokens,
+            BigDecimal inputCostUsd,
+            BigDecimal outputCostUsd,
+            BigDecimal totalCostUsd) {
+        if (!StringUtils.hasText(csvPath)) {
+            return;
+        }
+        String row = new StringBuilder()
+                .append(csvEscape(Instant.now().toString())).append(',')
+                .append(csvEscape(recordType)).append(',')
+                .append(csvEscape(requestId)).append(',')
+                .append(csvEscape(endpoint)).append(',')
+                .append(csvEscape(round)).append(',')
+                .append(csvEscape(provider)).append(',')
+                .append(csvEscape(model)).append(',')
+                .append(inputTokens).append(',')
+                .append(outputTokens).append(',')
+                .append(totalTokens).append(',')
+                .append(inputCostUsd.toPlainString()).append(',')
+                .append(outputCostUsd.toPlainString()).append(',')
+                .append(totalCostUsd.toPlainString()).append('\n')
+                .toString();
+
+        synchronized (csvLock) {
+            try {
+                Path path = Paths.get(csvPath);
+                Path parent = path.getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                boolean writeHeader = !Files.exists(path) || Files.size(path) == 0L;
+                if (writeHeader) {
+                    Files.write(
+                            path,
+                            (CSV_HEADER + row).getBytes(StandardCharsets.UTF_8),
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.APPEND);
+                } else {
+                    Files.write(
+                            path,
+                            row.getBytes(StandardCharsets.UTF_8),
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.APPEND);
+                }
+            } catch (IOException ex) {
+                log.warn("[CostTracker] Failed to write CSV row to '{}': {}", csvPath, ex.getMessage());
+            }
+        }
+    }
+
+    private String csvEscape(String value) {
+        if (value == null) {
+            return "";
+        }
+        if (value.indexOf(',') >= 0 || value.indexOf('"') >= 0
+                || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
+            return "\"" + value.replace("\"", "\"\"") + "\"";
+        }
+        return value;
+    }
+
     private ModelRate resolveRate(String model) {
         if (model != null && models != null) {
             String normalized = model.trim().toLowerCase(Locale.ROOT);
@@ -113,6 +196,14 @@ public class CostTrackerService {
         fallback.setInputPerMillion(defaultInputPerMillion);
         fallback.setOutputPerMillion(defaultOutputPerMillion);
         return fallback;
+    }
+
+    public String getCsvPath() {
+        return csvPath;
+    }
+
+    public void setCsvPath(String csvPath) {
+        this.csvPath = csvPath;
     }
 
     public BigDecimal getDefaultInputPerMillion() {
@@ -170,17 +261,38 @@ public class CostTrackerService {
                     requestId, round, provider, model,
                     record.getInputTokens(), record.getOutputTokens(), record.getTotalTokens(),
                     record.getTotalCostUsd().toPlainString());
+            appendCsvRow(
+                    "API_CALL",
+                    requestId,
+                    endpoint,
+                    String.valueOf(round),
+                    provider,
+                    model,
+                    record.getInputTokens(),
+                    record.getOutputTokens(),
+                    record.getTotalTokens(),
+                    record.getInputCostUsd(),
+                    record.getOutputCostUsd(),
+                    record.getTotalCostUsd());
             return record;
         }
 
         public RequestCostSummary finish() {
             long sumInput = 0L;
             long sumOutput = 0L;
+            BigDecimal sumInputCost = BigDecimal.ZERO.setScale(COST_SCALE, RoundingMode.HALF_UP);
+            BigDecimal sumOutputCost = BigDecimal.ZERO.setScale(COST_SCALE, RoundingMode.HALF_UP);
             BigDecimal sumCost = BigDecimal.ZERO.setScale(COST_SCALE, RoundingMode.HALF_UP);
+            String lastProvider = "";
+            String lastModel = "";
             for (ApiCallCostRecord call : apiCalls) {
                 sumInput += call.getInputTokens();
                 sumOutput += call.getOutputTokens();
+                sumInputCost = sumInputCost.add(call.getInputCostUsd()).setScale(COST_SCALE, RoundingMode.HALF_UP);
+                sumOutputCost = sumOutputCost.add(call.getOutputCostUsd()).setScale(COST_SCALE, RoundingMode.HALF_UP);
                 sumCost = sumCost.add(call.getTotalCostUsd()).setScale(COST_SCALE, RoundingMode.HALF_UP);
+                lastProvider = call.getProvider();
+                lastModel = call.getModel();
             }
             RequestCostSummary summary = new RequestCostSummary(
                     requestId,
@@ -195,6 +307,19 @@ public class CostTrackerService {
                     requestId, endpoint, apiCalls.size(),
                     summary.getTotalInputTokens(), summary.getTotalOutputTokens(), summary.getTotalTokens(),
                     summary.getTotalCostUsd().toPlainString());
+            appendCsvRow(
+                    "REQUEST_TOTAL",
+                    requestId,
+                    endpoint,
+                    String.valueOf(apiCalls.size()),
+                    lastProvider,
+                    lastModel,
+                    summary.getTotalInputTokens(),
+                    summary.getTotalOutputTokens(),
+                    summary.getTotalTokens(),
+                    sumInputCost,
+                    sumOutputCost,
+                    summary.getTotalCostUsd());
             return summary;
         }
     }
@@ -407,4 +532,3 @@ public class CostTrackerService {
         }
     }
 }
-
