@@ -132,5 +132,8 @@ class ClaudeApiServiceTest {
         assertFalse(result.getToolCalls().get(0).isError());
         assertEquals(FileReadTool.TOOL_NAME, result.getToolCalls().get(1).getToolName());
         assertEquals("Tool loop works!", result.getToolCalls().get(1).getOutput());
+        assertEquals(3, result.getCost().getApiCalls().size());
+        assertEquals(30L, result.getCost().getTotalInputTokens());
+        assertEquals(60L, result.getCost().getTotalOutputTokens());
     }
 }

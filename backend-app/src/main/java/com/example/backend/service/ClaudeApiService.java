@@ -8,6 +8,8 @@ import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUseBlock;
+import com.example.backend.service.CostTrackerService.RequestCostSummary;
+import com.example.backend.service.CostTrackerService.RequestTracker;
 import com.example.backend.tools.AgentTool;
 import com.fasterxml.jackson.core.type.TypeReference;
 import java.util.ArrayList;
@@ -31,7 +33,8 @@ public class ClaudeApiService {
     private static final String DEFAULT_PROMPT = "What is an AI agent?";
     private static final String DEFAULT_TOOLS_PROMPT =
             "Write a short greeting to target/tool-test.txt, read it back, and summarize what you found.";
-    private static final String SYSTEM_PROMPT = "You are a helpful assistant.";
+    private static final String SYSTEM_PROMPT =
+            "You are a helpful assistant. When using tools, never invent or fabricate file contents if a tool fails; report the error instead.";
     private static final int MAX_TOOL_ROUNDS = 5;
     private static final TypeReference<Map<String, Object>> MAP_TYPE =
             new TypeReference<Map<String, Object>>() {
@@ -41,6 +44,7 @@ public class ClaudeApiService {
     private final String model;
     private final ToolExecutorService toolExecutorService;
     private final GeminiApiService geminiApiService;
+    private final CostTrackerService costTrackerService;
     private volatile AnthropicClient client;
 
     public ClaudeApiService(String apiKey, String model) {
@@ -48,7 +52,15 @@ public class ClaudeApiService {
     }
 
     public ClaudeApiService(String apiKey, String model, List<AgentTool> tools) {
-        this(apiKey, model, new ToolExecutorService(tools), null);
+        this(apiKey, model, new ToolExecutorService(tools), null, new CostTrackerService());
+    }
+
+    public ClaudeApiService(
+            String apiKey,
+            String model,
+            ToolExecutorService toolExecutorService,
+            GeminiApiService geminiApiService) {
+        this(apiKey, model, toolExecutorService, geminiApiService, new CostTrackerService());
     }
 
     @Autowired
@@ -56,11 +68,13 @@ public class ClaudeApiService {
             @Value("${anthropic.api.key:}") String apiKey,
             @Value("${anthropic.model:claude-sonnet-5-5}") String model,
             ToolExecutorService toolExecutorService,
-            GeminiApiService geminiApiService) {
+            GeminiApiService geminiApiService,
+            CostTrackerService costTrackerService) {
         this.apiKey = apiKey != null ? apiKey.trim() : "";
         this.model = model;
         this.toolExecutorService = toolExecutorService;
         this.geminiApiService = geminiApiService;
+        this.costTrackerService = costTrackerService != null ? costTrackerService : new CostTrackerService();
     }
 
     /**
@@ -72,18 +86,23 @@ public class ClaudeApiService {
     }
 
     public ToolCallResult invokeClaudeBasic(String prompt) {
+        RequestTracker tracker = costTrackerService.startRequest("/api/claude/ask");
         try {
             log.info("Invoking Anthropic API (model={})", model);
-            return new ToolCallResult(invokeAnthropicBasic(prompt), model, Collections.<ToolExecutionTrace>emptyList());
+            String text = invokeAnthropicBasic(prompt, tracker);
+            RequestCostSummary cost = tracker.finish();
+            return new ToolCallResult(text, model, Collections.<ToolExecutionTrace>emptyList(), cost);
         } catch (Exception ex) {
             if (geminiApiService != null && geminiApiService.isConfigured()) {
                 log.warn("Anthropic API failed ({}). Falling back to Gemini API (model={}).",
                         ex.getMessage(), geminiApiService.getModel());
-                String geminiReply = geminiApiService.invokeGemini(prompt);
+                String geminiReply = geminiApiService.invokeGemini(prompt, tracker);
+                RequestCostSummary cost = tracker.finish();
                 return new ToolCallResult(
                         geminiReply,
                         geminiApiService.getModel(),
-                        Collections.<ToolExecutionTrace>emptyList());
+                        Collections.<ToolExecutionTrace>emptyList(),
+                        cost);
             }
             if (ex instanceof RuntimeException) {
                 throw (RuntimeException) ex;
@@ -97,14 +116,23 @@ public class ClaudeApiService {
      * falling back to Gemini function calling if Anthropic fails.
      */
     public ToolCallResult invokeClaudeWithTools(String prompt) {
+        RequestTracker tracker = costTrackerService.startRequest("/api/claude/tools/ask");
         try {
             log.info("Invoking Anthropic API with tools (model={})", model);
-            return invokeAnthropicWithTools(prompt);
+            ToolCallResult result = invokeAnthropicWithTools(prompt, tracker);
+            RequestCostSummary cost = tracker.finish();
+            return new ToolCallResult(result.getText(), result.getModel(), result.getToolCalls(), cost);
         } catch (Exception ex) {
             if (geminiApiService != null && geminiApiService.isConfigured()) {
                 log.warn("Anthropic tool call failed ({}). Falling back to Gemini API (model={}).",
                         ex.getMessage(), geminiApiService.getModel());
-                return geminiApiService.invokeGeminiWithTools(prompt);
+                ToolCallResult geminiResult = geminiApiService.invokeGeminiWithTools(prompt, tracker);
+                RequestCostSummary cost = tracker.finish();
+                return new ToolCallResult(
+                        geminiResult.getText(),
+                        geminiResult.getModel(),
+                        geminiResult.getToolCalls(),
+                        cost);
             }
             if (ex instanceof RuntimeException) {
                 throw (RuntimeException) ex;
@@ -121,7 +149,7 @@ public class ClaudeApiService {
         return getOrCreateClient().messages().create(params);
     }
 
-    private String invokeAnthropicBasic(String prompt) {
+    private String invokeAnthropicBasic(String prompt, RequestTracker tracker) {
         validateApiKey();
         String effectivePrompt = StringUtils.hasText(prompt) ? prompt : DEFAULT_PROMPT;
 
@@ -132,11 +160,17 @@ public class ClaudeApiService {
                 .addUserMessage(effectivePrompt)
                 .build();
 
+        log.info("[Anthropic Request] model={}, system=\"{}\", prompt=\"{}\"",
+                model, SYSTEM_PROMPT, effectivePrompt);
         Message response = sendMessage(params);
-        return requireNonEmptyText(response);
+        recordAnthropicUsage(tracker, 1, response);
+        String text = requireNonEmptyText(response);
+        log.info("[Anthropic Response] id={}, stopReason={}, text=\"{}\"",
+                response.id(), response.stopReason().map(Object::toString).orElse("unknown"), text);
+        return text;
     }
 
-    private ToolCallResult invokeAnthropicWithTools(String prompt) {
+    private ToolCallResult invokeAnthropicWithTools(String prompt, RequestTracker tracker) {
         validateApiKey();
         String effectivePrompt = StringUtils.hasText(prompt) ? prompt : DEFAULT_TOOLS_PROMPT;
 
@@ -146,19 +180,40 @@ public class ClaudeApiService {
                 .system(SYSTEM_PROMPT)
                 .addUserMessage(effectivePrompt);
 
+        List<String> registeredTools = new ArrayList<String>();
         for (AgentTool tool : toolExecutorService.getTools()) {
             paramsBuilder.addTool(tool.toAnthropicTool());
+            registeredTools.add(tool.getName());
         }
 
         List<ToolExecutionTrace> traces = new ArrayList<ToolExecutionTrace>();
 
         for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
-            Message response = sendMessage(paramsBuilder.build());
+            MessageCreateParams builtParams = paramsBuilder.build();
+            log.info("[Anthropic Round {}/{}] Request | model={}, system=\"{}\", messages={}, tools={}, prompt=\"{}\"",
+                    round + 1, MAX_TOOL_ROUNDS, model, SYSTEM_PROMPT,
+                    builtParams.messages().size(), registeredTools, effectivePrompt);
+            Message response = sendMessage(builtParams);
+            recordAnthropicUsage(tracker, round + 1, response);
             List<ToolUseBlock> toolUses = extractToolUses(response);
 
             if (toolUses.isEmpty()) {
-                return new ToolCallResult(requireNonEmptyText(response), model, traces);
+                String finalText = requireNonEmptyText(response);
+                log.info("[Anthropic Round {}/{}] Response | id={}, stopReason={}, totalToolCalls={}, text=\"{}\"",
+                        round + 1, MAX_TOOL_ROUNDS, response.id(),
+                        response.stopReason().map(Object::toString).orElse("unknown"),
+                        traces.size(), finalText);
+                return new ToolCallResult(finalText, model, traces);
             }
+
+            List<String> requestedDetails = new ArrayList<String>();
+            for (ToolUseBlock toolUse : toolUses) {
+                requestedDetails.add(toolUse.name() + "(id=" + toolUse.id() + ", input=" + toolUse._input() + ")");
+            }
+            log.info("[Anthropic Round {}/{}] Response | id={}, stopReason={}, toolCalls={}",
+                    round + 1, MAX_TOOL_ROUNDS, response.id(),
+                    response.stopReason().map(Object::toString).orElse("unknown"),
+                    requestedDetails);
 
             List<ContentBlockParam> assistantBlocks = response.content().stream()
                     .map(ContentBlock::toParam)
@@ -176,11 +231,25 @@ public class ClaudeApiService {
                                 .isError(trace.isError())
                                 .build()));
             }
+            log.info("[Anthropic Round {}/{}] Appending {} tool result(s) for next Anthropic turn",
+                    round + 1, MAX_TOOL_ROUNDS, toolResultBlocks.size());
             paramsBuilder.addUserMessageOfContentBlockParams(toolResultBlocks);
         }
 
         throw new IllegalStateException(
                 "Exceeded maximum tool-calling rounds (" + MAX_TOOL_ROUNDS + ").");
+    }
+
+    private void recordAnthropicUsage(RequestTracker tracker, int round, Message response) {
+        if (tracker == null || response == null || response.usage() == null) {
+            return;
+        }
+        tracker.recordApiCall(
+                "anthropic",
+                model,
+                round,
+                response.usage().inputTokens(),
+                response.usage().outputTokens());
     }
 
     private ToolExecutionTrace executeTool(ToolUseBlock toolUse) {
@@ -244,11 +313,21 @@ public class ClaudeApiService {
         private final String text;
         private final String model;
         private final List<ToolExecutionTrace> toolCalls;
+        private final RequestCostSummary cost;
 
         public ToolCallResult(String text, String model, List<ToolExecutionTrace> toolCalls) {
+            this(text, model, toolCalls, null);
+        }
+
+        public ToolCallResult(
+                String text,
+                String model,
+                List<ToolExecutionTrace> toolCalls,
+                RequestCostSummary cost) {
             this.text = text;
             this.model = model;
             this.toolCalls = Collections.unmodifiableList(new ArrayList<ToolExecutionTrace>(toolCalls));
+            this.cost = cost;
         }
 
         public String getText() {
@@ -261,6 +340,10 @@ public class ClaudeApiService {
 
         public List<ToolExecutionTrace> getToolCalls() {
             return toolCalls;
+        }
+
+        public RequestCostSummary getCost() {
+            return cost;
         }
     }
 

@@ -4,6 +4,8 @@ import com.anthropic.core.JsonValue;
 import com.anthropic.models.messages.Tool;
 import com.example.backend.service.ClaudeApiService.ToolCallResult;
 import com.example.backend.service.ClaudeApiService.ToolExecutionTrace;
+import com.example.backend.service.CostTrackerService.RequestCostSummary;
+import com.example.backend.service.CostTrackerService.RequestTracker;
 import com.example.backend.tools.AgentTool;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -42,7 +44,8 @@ public class GeminiApiService {
     private static final String DEFAULT_PROMPT = "What is an AI agent?";
     private static final String DEFAULT_TOOLS_PROMPT =
             "Write a short greeting to target/tool-test.txt, read it back, and summarize what you found.";
-    private static final String SYSTEM_PROMPT = "You are a helpful assistant.";
+    private static final String SYSTEM_PROMPT =
+            "You are a helpful assistant. When using tools, never invent or fabricate file contents if a tool fails; report the error instead.";
     private static final String GEMINI_BASE_URL =
             "https://generativelanguage.googleapis.com/v1beta/models/";
     private static final int MAX_TOOL_ROUNDS = 5;
@@ -53,21 +56,24 @@ public class GeminiApiService {
     private final String apiKey;
     private final String model;
     private final ToolExecutorService toolExecutorService;
+    private final CostTrackerService costTrackerService;
     private final ObjectMapper objectMapper;
     private final RestTemplate restTemplate;
 
     public GeminiApiService(String apiKey, String model, List<AgentTool> tools) {
-        this(apiKey, model, new ToolExecutorService(tools));
+        this(apiKey, model, new ToolExecutorService(tools), new CostTrackerService());
     }
 
     @Autowired
     public GeminiApiService(
             @Value("${gemini.api.key:}") String apiKey,
             @Value("${gemini.model:gemini-3.5-flash-lite}") String model,
-            ToolExecutorService toolExecutorService) {
+            ToolExecutorService toolExecutorService,
+            CostTrackerService costTrackerService) {
         this.apiKey = apiKey != null ? apiKey.trim() : "";
         this.model = StringUtils.hasText(model) ? model.trim() : "gemini-3.5-flash-lite";
         this.toolExecutorService = toolExecutorService;
+        this.costTrackerService = costTrackerService != null ? costTrackerService : new CostTrackerService();
         this.objectMapper = new ObjectMapper();
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(15000);
@@ -84,15 +90,34 @@ public class GeminiApiService {
     }
 
     public String invokeGemini(String prompt) {
+        RequestTracker tracker = costTrackerService.startRequest("gemini-basic");
+        String text = invokeGemini(prompt, tracker);
+        tracker.finish();
+        return text;
+    }
+
+    public String invokeGemini(String prompt, RequestTracker tracker) {
         validateApiKey();
         String effectivePrompt = StringUtils.hasText(prompt) ? prompt : DEFAULT_PROMPT;
 
         ObjectNode requestBody = createBaseRequest(effectivePrompt);
+        log.info("[Gemini Basic] Request input | model={}, payload={}", model, requestBody);
         JsonNode responseJson = sendGenerateContentRequest(requestBody);
-        return requireNonEmptyText(extractCandidateContent(responseJson));
+        log.info("[Gemini Basic] Raw response | model={}, response={}", model, responseJson);
+        recordGeminiUsage(tracker, 1, responseJson);
+        String text = requireNonEmptyText(extractCandidateContent(responseJson));
+        log.info("[Gemini Basic] Extracted text | model={}, text=\"{}\"", model, text);
+        return text;
     }
 
     public ToolCallResult invokeGeminiWithTools(String prompt) {
+        RequestTracker tracker = costTrackerService.startRequest("gemini-tools");
+        ToolCallResult result = invokeGeminiWithTools(prompt, tracker);
+        RequestCostSummary summary = tracker.finish();
+        return new ToolCallResult(result.getText(), result.getModel(), result.getToolCalls(), summary);
+    }
+
+    public ToolCallResult invokeGeminiWithTools(String prompt, RequestTracker tracker) {
         validateApiKey();
         String effectivePrompt = StringUtils.hasText(prompt) ? prompt : DEFAULT_TOOLS_PROMPT;
 
@@ -107,13 +132,26 @@ public class GeminiApiService {
         List<ToolExecutionTrace> traces = new ArrayList<ToolExecutionTrace>();
 
         for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
+            log.info("[Gemini Round {}/{}] Request input | model={}, payload={}",
+                    round + 1, MAX_TOOL_ROUNDS, model, requestBody);
+
             JsonNode responseJson = sendGenerateContentRequest(requestBody);
+            log.info("[Gemini Round {}/{}] Raw response | model={}, response={}",
+                    round + 1, MAX_TOOL_ROUNDS, model, responseJson);
+            recordGeminiUsage(tracker, round + 1, responseJson);
+
             JsonNode modelContent = extractCandidateContent(responseJson);
             List<JsonNode> functionCalls = extractFunctionCalls(modelContent);
 
             if (functionCalls.isEmpty()) {
-                return new ToolCallResult(requireNonEmptyText(modelContent), model, traces);
+                String finalText = requireNonEmptyText(modelContent);
+                log.info("[Gemini Round {}/{}] Final response (no tool calls) | totalToolCalls={}, text=\"{}\"",
+                        round + 1, MAX_TOOL_ROUNDS, traces.size(), finalText);
+                return new ToolCallResult(finalText, model, traces);
             }
+
+            log.info("[Gemini Round {}/{}] Gemini requested {} functionCall(s): {}",
+                    round + 1, MAX_TOOL_ROUNDS, functionCalls.size(), functionCalls);
 
             contents.add(modelContent.deepCopy());
 
@@ -138,6 +176,8 @@ public class GeminiApiService {
             }
 
             contents.add(functionTurn);
+            log.info("[Gemini Round {}/{}] Appended functionResponse turn={}",
+                    round + 1, MAX_TOOL_ROUNDS, functionTurn);
         }
 
         throw new IllegalStateException(
@@ -146,24 +186,40 @@ public class GeminiApiService {
 
     protected JsonNode sendGenerateContentRequest(ObjectNode requestBody) {
         String url = GEMINI_BASE_URL + model + ":generateContent";
-        log.info("Sending request to Gemini API (model={})", model);
         try {
             String json = objectMapper.writeValueAsString(requestBody);
+            log.info("[Gemini HTTP] POST {} | body={}", url, json);
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
             headers.set("x-goog-api-key", apiKey);
 
             HttpEntity<String> entity = new HttpEntity<String>(json, headers);
             ResponseEntity<String> response = restTemplate.postForEntity(url, entity, String.class);
-            return objectMapper.readTree(response.getBody());
+            String responseBody = response.getBody();
+            log.info("[Gemini HTTP] Status {} | body={}", response.getStatusCodeValue(), responseBody);
+            return objectMapper.readTree(responseBody);
         } catch (HttpStatusCodeException ex) {
+            log.warn("[Gemini HTTP Error] Status {} | body={}",
+                    ex.getRawStatusCode(), ex.getResponseBodyAsString());
             throw new IllegalStateException(
                     "Gemini API error (" + ex.getRawStatusCode() + "): "
                             + extractErrorMessage(ex.getResponseBodyAsString()),
                     ex);
         } catch (Exception ex) {
+            log.warn("[Gemini HTTP Error] Failed to call Gemini API: {}", ex.getMessage());
             throw new IllegalStateException("Failed to call Gemini API: " + ex.getMessage(), ex);
         }
+    }
+
+    private void recordGeminiUsage(RequestTracker tracker, int round, JsonNode responseJson) {
+        if (tracker == null || responseJson == null) {
+            return;
+        }
+        JsonNode usage = responseJson.path("usageMetadata");
+        long inputTokens = usage.path("promptTokenCount").asLong(0L);
+        long outputTokens = usage.path("candidatesTokenCount").asLong(0L)
+                + usage.path("thoughtsTokenCount").asLong(0L);
+        tracker.recordApiCall("gemini", model, round, inputTokens, outputTokens);
     }
 
     private ObjectNode createBaseRequest(String userPrompt) {
@@ -282,4 +338,3 @@ public class GeminiApiService {
         }
     }
 }
-

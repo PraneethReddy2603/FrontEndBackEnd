@@ -1,8 +1,6 @@
 com\example\backend\GeminiApiServiceTest$1.class
-com\example\backend\GeminiApiServiceTest.class
+com\example\backend\CostTrackerServiceTest.class
 com\example\backend\ClaudeApiServiceTest$1.class
-com\example\backend\ClaudeControllerTest.class
 com\example\backend\tools\ToolsTest.class
 com\example\backend\GeminiApiServiceTest$2.class
 com\example\backend\GeminiApiServiceTest$3.class
-com\example\backend\ClaudeApiServiceTest.class

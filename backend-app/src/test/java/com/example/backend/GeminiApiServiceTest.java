@@ -78,6 +78,9 @@ class GeminiApiServiceTest {
         assertFalse(result.getToolCalls().get(0).isError());
         assertEquals(FileReadTool.TOOL_NAME, result.getToolCalls().get(1).getToolName());
         assertEquals("Hello from Gemini tool!", result.getToolCalls().get(1).getOutput());
+        assertEquals(3, result.getCost().getApiCalls().size());
+        assertEquals(45L, result.getCost().getTotalInputTokens());
+        assertEquals(18L, result.getCost().getTotalOutputTokens());
     }
 
     @Test
@@ -117,6 +120,9 @@ class GeminiApiServiceTest {
         ObjectNode fc = content.putArray("parts").addObject().putObject("functionCall");
         fc.put("name", name);
         fc.set("args", args);
+        ObjectNode usage = root.putObject("usageMetadata");
+        usage.put("promptTokenCount", 15);
+        usage.put("candidatesTokenCount", 6);
         return root;
     }
 
@@ -126,6 +132,9 @@ class GeminiApiServiceTest {
         ObjectNode content = candidates.addObject().putObject("content");
         content.put("role", "model");
         content.putArray("parts").addObject().put("text", text);
+        ObjectNode usage = root.putObject("usageMetadata");
+        usage.put("promptTokenCount", 15);
+        usage.put("candidatesTokenCount", 6);
         return root;
     }
 }

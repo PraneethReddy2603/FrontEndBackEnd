@@ -2,9 +2,13 @@ package com.example.backend.controller;
 
 import com.example.backend.service.ClaudeApiService;
 import com.example.backend.service.ClaudeApiService.ToolCallResult;
+import com.example.backend.service.CostTrackerService;
+import com.example.backend.service.CostTrackerService.SessionCostSnapshot;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
@@ -19,10 +23,16 @@ import org.springframework.web.bind.annotation.RestController;
 @CrossOrigin(origins = "${app.cors.allowed-origins:http://localhost:3000}")
 public class ClaudeController {
 
-    private final ClaudeApiService claudeApiService;
+    private static final Logger log = LoggerFactory.getLogger(ClaudeController.class);
 
-    public ClaudeController(ClaudeApiService claudeApiService) {
+    private final ClaudeApiService claudeApiService;
+    private final CostTrackerService costTrackerService;
+
+    public ClaudeController(
+            ClaudeApiService claudeApiService,
+            CostTrackerService costTrackerService) {
         this.claudeApiService = claudeApiService;
+        this.costTrackerService = costTrackerService;
     }
 
     @GetMapping("/health")
@@ -33,15 +43,26 @@ public class ClaudeController {
         return ResponseEntity.ok(payload);
     }
 
+    @GetMapping("/costs")
+    public ResponseEntity<SessionCostSnapshot> costs() {
+        return ResponseEntity.ok(costTrackerService.getSessionSnapshot());
+    }
+
     @PostMapping("/ask")
     public ResponseEntity<Map<String, Object>> askClaude(
             @RequestBody(required = false) Map<String, String> requestBody) {
         String prompt = requestBody != null ? requestBody.get("prompt") : null;
+        log.info("Received POST /api/claude/ask | inputPrompt={}", prompt);
         return executeWithErrorHandling(() -> {
             ToolCallResult result = claudeApiService.invokeClaudeBasic(prompt);
             Map<String, Object> payload = new HashMap<String, Object>();
             payload.put("text", result.getText());
             payload.put("model", result.getModel());
+            if (result.getCost() != null) {
+                payload.put("cost", result.getCost());
+            }
+            log.info("Responding POST /api/claude/ask | model={}, responseText={}",
+                    result.getModel(), result.getText());
             return payload;
         });
     }
@@ -50,12 +71,18 @@ public class ClaudeController {
     public ResponseEntity<Map<String, Object>> askClaudeWithTools(
             @RequestBody(required = false) Map<String, String> requestBody) {
         String prompt = requestBody != null ? requestBody.get("prompt") : null;
+        log.info("Received POST /api/claude/tools/ask | inputPrompt={}", prompt);
         return executeWithErrorHandling(() -> {
             ToolCallResult result = claudeApiService.invokeClaudeWithTools(prompt);
             Map<String, Object> payload = new HashMap<String, Object>();
             payload.put("text", result.getText());
             payload.put("model", result.getModel());
             payload.put("toolCalls", result.getToolCalls());
+            if (result.getCost() != null) {
+                payload.put("cost", result.getCost());
+            }
+            log.info("Responding POST /api/claude/tools/ask | model={}, toolCalls={}, responseText={}",
+                    result.getModel(), result.getToolCalls().size(), result.getText());
             return payload;
         });
     }

@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: com.example.backend.CostTrackerServiceTest
+-------------------------------------------------------------------------------
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0 s - in com.example.backend.CostTrackerServiceTest

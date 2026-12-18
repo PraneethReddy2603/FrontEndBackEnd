@@ -49,7 +49,8 @@ public class FileReadTool implements AgentTool {
         String requestedPath = ToolSupport.requireString(input, "path");
         Path target = ToolSupport.resolveWorkspacePath(workspaceDir, requestedPath);
         if (!Files.exists(target) || Files.isDirectory(target)) {
-            throw new IllegalArgumentException("File does not exist: " + requestedPath);
+            throw new IllegalArgumentException(
+                    "File does not exist: " + requestedPath + " (resolved path: " + target + ")");
         }
         String content = new String(Files.readAllBytes(target), StandardCharsets.UTF_8);
         if (content.length() > MAX_CHARS) {
